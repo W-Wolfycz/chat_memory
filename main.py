@@ -47,6 +47,9 @@ from .storage import (
 )
 from .media_archive import MediaArchiver
 from .group_names import GroupNameCache, fetch_group_names
+from .persona_compat import has_event_store, resolve_persona_id
+from .media_caption import CaptionStore, extract_caption_text, pick_caption_target
+from .media_tools import MediaArchiveLookup, build_view_image_tool
 from . import shared_store
 from .ui.repository import ChatMemoryRepository
 from .ui.web_api import ChatMemoryUiWebApi
@@ -62,6 +65,7 @@ from .message_classifier import (
 )
 from .context_builder import (
     CM_GENERAL_RULES,
+    CM_IMAGE_VIEW_RULE,
     CROSS_SESSION_CONTEXT_INSTRUCTION,
     CROSS_SESSION_SOURCE_MARKER_PREFIX,
     FULL_GROUP_CONTEXT_INSTRUCTION,
@@ -85,8 +89,8 @@ from .context_window import (
     AnchorStore,
     WindowPlan,
     advance_anchor,
+    anchors_from_rows as _anchors_from_rows,
     plan_window,
-    row_coord as _row_coord,
     scope_key as _window_scope_key,
     UNIT_MESSAGE as _UNIT_MESSAGE,
     UNIT_ROUND as _UNIT_ROUND,
@@ -104,6 +108,10 @@ from .relation_codec import (
 
 _TAKEOVER_APPLIED_EXTRA = "chat_memory_takeover_applied"
 _CURRENT_FOCUS_INJECTED_EXTRA = "chat_memory_current_focus_injected"
+# 本轮已清空 native history（4.30 上把 req.conversation 让出去，见 _resume_conversation）
+_NATIVE_RESET_EXTRA = "chat_memory_native_reset"
+# 上面那个流程里需要还原的 ProviderRequest（钩子拿不到 runner 的 req，只能经事件带）
+_NATIVE_RESET_REQ_EXTRA = "chat_memory_native_reset_req"
 # 配置白名单可直接选的 content_kind（与存储值一一对应；旧大类 media 等值忽略）
 _CONTENT_KIND_OPTIONS = frozenset(
     {"text", "image", "video", "voice", "emoji", "poke", "file", "forward", "event"}
@@ -307,6 +315,11 @@ class ChatMemoryPlugin(Star):
         self.ct_limit_rounds = max(1, int(ct_conf.get("limit_rounds", 30)))
         self.ct_max_context_chars = max(0, int(ct_conf.get("max_context_chars", 0)))
         self.ct_clear_native_history = bool(ct_conf.get("clear_native_history", True))
+        # 4.30 上清史是"本轮先把 req.conversation 让出去、收尾前还回来"（见
+        # _reset_native_history）：让出去的对话与"本轮是否已清"都按轮存放在这里，
+        # 每轮开始时由 mark_llm_triggered 复位。
+        self._deferred_conversation: Any = None
+        self._native_history_cleared = False
         # 严格接管默认开启：CM 无可用记录时也显式置空 req.contexts，避免静默回退 native。
         # 通用部署可按需开启 fallback；用户个人 LM×CM 部署保持严格接管。
         self.ct_fallback_to_native_on_empty = bool(
@@ -416,6 +429,27 @@ class ChatMemoryPlugin(Star):
             max_total_mb=self._to_int(media_conf.get("max_total_mb"), 2048),
         )
         self._media_cleanup_task: Optional[asyncio.Task] = None
+
+        # 图片内容（2.2.0，两项都挂在 media_archive 组下）：
+        # - 描述留存：只读取 AstrBot 核心已经生成的 <image_caption>，不发起任何 LLM 调用；
+        # - 取图工具：模型可按 media_id 回档取原图，默认关（每张图会多消耗 token）。
+        self.caption_capture_enabled = self._to_bool(
+            media_conf.get("keep_image_caption"), True
+        )
+        self.caption_store = CaptionStore(self.db.async_session)
+        # 归档行被清理时同步删描述（MediaArchiver 构造在前，这里回填）
+        self.media_archiver.caption_store = self.caption_store
+        self.view_image_enabled = self._to_bool(
+            media_conf.get("image_read_tool"), False
+        )
+        self.view_image_tool = build_view_image_tool(
+            MediaArchiveLookup(
+                async_session=self.db.async_session,
+                media_dir=self.media_archiver.media_dir,
+            )
+            if self.view_image_enabled
+            else None
+        )
 
         # 只读查询台（1.4.0 并入）：initialize 阶段构建，此处占位防误用。
         self.ui_repository: Optional[ChatMemoryRepository] = None
@@ -1094,23 +1128,23 @@ class ChatMemoryPlugin(Star):
 
     async def _get_effective_persona(self, umo: str, event: AstrMessageEvent,
                                      cid: Optional[str] = None) -> str:
-        """通过 resolve_selected_persona 获取当前实际生效的 persona_id。
+        """获取当前实际生效的 persona_id（跨 AstrBot 版本的签名差异见 ``persona_compat``）。
 
-        与 _ensure_persona_and_skills 同源，保证 CM 记录/过滤的 persona 与 LLM
-        实际使用的 persona 一致。优先级：session 规则 > conversation.persona_id > config 默认。
+        与核心的 _ensure_persona_and_skills 同源，保证 CM 记录/过滤的 persona 与 LLM
+        实际使用的 persona 一致。优先级：session 强制 > conversation.persona_id > config 默认。
         None / '[%None]' / 异常一律返回空串（兜底跳过过滤）。
+
+        4.30 起 ``resolve_selected_persona`` 只认 ``(umo, platform_name)``、返回 3 元组，
+        所以这里不直接调它——走 ``persona_compat.resolve_persona_id`` 适配两套签名。
         """
         try:
             conv_persona_id = await self._get_curr_persona(umo, cid) or None
-            # provider_settings 是 resolve_selected_persona 的废参数（函数体不读），不再传。
-            resolved, _, _, _ = await self.context.persona_manager.resolve_selected_persona(
+            return await resolve_persona_id(
+                self.context.persona_manager,
                 umo=umo,
-                conversation_persona_id=conv_persona_id,
                 platform_name=event.get_platform_name(),
+                conversation_persona_id=conv_persona_id,
             )
-            if resolved and resolved != "[%None]":
-                return resolved
-            return ""
         except Exception:
             return ""
 
@@ -1607,6 +1641,14 @@ class ChatMemoryPlugin(Star):
         user_template, relation_data, media_entries, media_refs = (
             self._build_relation_seed_full(event)
         )
+        # 供 on_llm_request 阶段识别"本轮图片"（核心的 <image_caption> 要按 media_id 落库）。
+        # 这里给的 media_id 与写进 relation_data.media 的是同一批，渲染/留存不会错位。
+        event.set_extra(
+            "chat_memory_turn_image_ids",
+            [str(e.get("id")) for e in media_entries
+             if isinstance(e, dict) and e.get("id")
+             and str(e.get("kind") or "") == "image"],
+        )
         if "poke" in kind:
             # 戳一戳并入事件协议（1.5.0）：kind 归一为 event，event 结构随
             # relation 落库；target 取 poke 条目已解析的昵称，operator 取发言者。
@@ -1891,6 +1933,12 @@ class ChatMemoryPlugin(Star):
         if event.get_extra("chat_memory_llm_triggered"):
             return
 
+        # 新的一轮：清掉上一轮留下的"本轮已清 native history"标记（见 _resume_conversation）
+        event.set_extra(_NATIVE_RESET_EXTRA, False)
+        event.set_extra(_NATIVE_RESET_REQ_EXTRA, None)
+        self._deferred_conversation = None
+        self._native_history_cleared = False
+
         if not event.get_extra("chat_memory_captured"):
             logger.debug(f"{self._log_prefix(event)} LLM 触发，补捕获 user（首条消息兜底）")
             ok = await self._capture_user_internal(event)
@@ -1912,8 +1960,130 @@ class ChatMemoryPlugin(Star):
         await self._safe_update_llm_status_by_turn(umo, cid, turn_id, _LLM_PENDING)
         logger.debug(f"{self._log_prefix(event)} turn[{turn_id}] llm_status -> llm_pending")
 
-    # ── 工具调用捕获（写入 CM 数据库）──────────────────
+    # ── 图片识图描述捕获（只读核心产物，不发起 LLM 调用）──────
 
+    @filter.on_llm_request()
+    async def capture_image_caption(self, event: AstrMessageEvent, req: ProviderRequest):
+        """把 AstrBot 核心本轮生成的 ``<image_caption>`` 按 media_id 存下来。
+
+        **为什么只在这读**：核心只在「主模型不支持识图 + 配了识图 provider」时才生成
+        caption（`agent_input.py:352`），并作为普通 ``TextPart`` 追加到
+        ``extra_user_content_parts``——它没有 ``mark_as_temp()``，所以会进 AstrBot 的
+        history，但那份 history 在 CM 接管时被整体替换，用不上。CM 自己在
+        ``on_llm_request`` 读一次存进库，历史图片才有描述可渲染。
+
+        **为什么不做任何 LLM 调用**：CM 是消息归档插件。核心没给 caption 时（主模型
+        支持识图）这里什么都不做，不排队、不重试、不留空行——避免"看起来配了却没生效"。
+
+        时序：识图发生在 ``build_main_agent()`` 内、本 hook 之前（4.29.4
+        `internal.py:265`→`:307`；4.30.3 `builder.py:125`→`:234`），所以这里读到的一定
+        是本轮的 caption。
+        """
+        if not getattr(self, "caption_capture_enabled", False):
+            return
+        try:
+            caption = extract_caption_text(
+                getattr(req, "extra_user_content_parts", None) or ()
+            )
+            if not caption:
+                return
+            # 本轮这条消息的图片：优先取渲染时用的 relation seed（与落库同一份），
+            # 退回事件里已捕获记录写入时留下的 media id 列表。
+            media_ids = self._current_turn_image_ids(event)
+            if not media_ids:
+                logger.debug(
+                    f"{self._log_prefix(event)} 核心给了 caption 但本轮无图片 id，跳过留存"
+                )
+                return
+            store = getattr(self, "caption_store", None)
+            if store is None:
+                return
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            target = pick_caption_target(media_ids, caption)
+            if not target:
+                return
+            if len(media_ids) > 1:
+                logger.debug(
+                    f"{self._log_prefix(event)} 核心返回的是多图合并描述，"
+                    f"只留存首图（本轮 {len(media_ids)} 张）"
+                )
+            saved = 0
+            if await store.save(target, caption, now=now):
+                saved += 1
+            if saved:
+                logger.debug(
+                    f"{self._log_prefix(event)} 图片描述已留存 "
+                    f"({saved} 张, {len(caption)} 字)"
+                )
+        except Exception as exc:  # noqa: BLE001 - 留存失败只影响画质，不影响本轮对话
+            logger.warning(
+                f"{self._log_prefix(event)} 图片描述留存失败: {type(exc).__name__}"
+            )
+
+    def _current_turn_image_ids(self, event: AstrMessageEvent) -> list[str]:
+        """本轮消息里图片的 media_id 列表（按出现顺序，可能为空）。
+
+        来源顺序：捕获时记在 extras 上的 ``chat_memory_turn_image_ids``（写入侧权威），
+        再退回 ``req`` 侧无法直接拿到的场景（返回空）。
+        """
+        cached = event.get_extra("chat_memory_turn_image_ids")
+        if isinstance(cached, list):
+            return [str(item) for item in cached if item]
+        return []
+
+    @filter.on_llm_request(priority=-500)
+    async def inject_view_image_tool(self, event: AstrMessageEvent, req: ProviderRequest):
+        """把取图工具挂到本轮请求上（默认关闭，用户显式开启才注入）。
+
+        为什么需要它：历史图片在上下文里只有 ``<cm_image id="...">描述</cm_image>``，
+        图片本体从不在上下文里（AstrBot 原生 history 只带会失效的临时路径，
+        实测 13/13 已不存在）。模型要"真的看那张图"，只能按 ``media_id`` 回档取。
+
+        **不判断主模型能不能识图**。核心确实在 ``build_main_agent`` 里就把本轮
+        provider 选定了（含 ``_select_image_chat_provider`` 往 fallback 换那一层），
+        但那个结果只存在 ``MainAgentBuildResult.provider`` 这个局部变量里：``req``
+        与 ``event`` 都没有 provider 字段，``register_active_runner`` 又晚于本 hook。
+        插件拿不到，就只能按会话默认 provider 去猜，而猜错会让模型反复调一个取回图
+        也看不见的工具。所以这里只看开关，让模型自己按工具描述里的说明决定要不要调
+        （"看不到图就别调"）。开关开了但模型不识图时，那一次调用会失败并如实返回
+        错误，不会静默。
+
+        priority=-500：晚于上下文接管（-100）而早于当前轮焦点（-1000），
+        确保工具挂在最终请求上、不会被后续 hook 覆盖。
+        """
+        if not getattr(self, "view_image_enabled", False):
+            return
+        tool = getattr(self, "view_image_tool", None)
+        if tool is None:
+            return
+        try:
+            tool_set = getattr(req, "func_tool", None)
+            if tool_set is None:
+                from astrbot.core.agent.tool import ToolSet
+
+                tool_set = ToolSet()
+                req.func_tool = tool_set
+            # ToolSet 按 name 存放，重复 add 同一工具是幂等的——不需要额外的去重标记。
+            # 上一版按 event 记标记，导致 tool loop 第二轮起拿不到工具（模型想再取
+            # 一张就没入口了）。
+            tool_set.add_tool(tool)
+            # 规则与工具**必须成对出现**：规则提到 cm_view_image 而工具并不存在，
+            # 会让模型假装调用或凭空描述图片内容。所以 image 规则在工具真正挂上
+            # 之后由这里补，而不是在 `_append_general_rules` 里按配置决定。
+            existing = (getattr(req, "system_prompt", "") or "").strip()
+            if CM_IMAGE_VIEW_RULE not in existing:
+                req.system_prompt = (
+                    f"{existing}\n{CM_IMAGE_VIEW_RULE}"
+                    if existing
+                    else CM_IMAGE_VIEW_RULE
+                )
+            logger.debug(f"{self._log_prefix(event)} 已注入取图工具 cm_view_image")
+        except Exception as exc:  # noqa: BLE001 - 注入失败不影响本轮对话
+            logger.warning(
+                f"{self._log_prefix(event)} 取图工具注入失败: {type(exc).__name__}"
+            )
+
+    # ── 工具调用捕获（写入 CM 数据库）──────────────────
     @staticmethod
     def _tool_result_to_text(tool_result) -> str:
         """把 CallToolResult 转成可存档的纯文本。
@@ -2230,7 +2400,11 @@ class ChatMemoryPlugin(Star):
         event.set_extra(_TAKEOVER_APPLIED_EXTRA, True)
 
         if self.ct_clear_native_history:
-            await self._safe_reset_history(umo, cid)
+            self._native_history_cleared = await self._reset_native_history(
+                event, cid, req
+            )
+            event.set_extra(_NATIVE_RESET_EXTRA, self._native_history_cleared)
+            event.set_extra(_NATIVE_RESET_REQ_EXTRA, req if self._native_history_cleared else None)
 
         logger.debug(
             f"{self._log_prefix(event)} 接管 contexts={len(contexts)} "
@@ -2273,6 +2447,35 @@ class ChatMemoryPlugin(Star):
                 f"{self._log_prefix(event)} 当前轮焦点注入失败: {type(exc).__name__}"
             )
 
+    @filter.on_agent_done()
+    async def release_native_history_reset(
+        self, event: AstrMessageEvent, run_context, llm_response
+    ) -> None:
+        """本轮 Agent 收尾：把 4.30 上让出去的对话还回来，让清史落到库。
+
+        见 ``_reset_native_history``：带事件存储的宿主上本轮不建 writer，宿主在
+        Agent 收尾之后才写回历史（4.30 走 ``writer.save_history`` / ``commit``，4.29
+        走 ``_save_to_history``），所以在这里还原 cid、并把 ``req.contexts`` 置空，
+        写回的就是空历史。
+
+        ``req`` 从事件 extra 取：它挂在 runner 的私有属性上，``run_context`` 里只有
+        ``AstrAgentContext``（context/event/extra），拿不到请求对象。
+
+        任何异常都只记类型：这是收尾清理，不该让已经在进行的发送/存档失败。
+        """
+        if not event.get_extra(_NATIVE_RESET_EXTRA, False):
+            return
+        event.set_extra(_NATIVE_RESET_EXTRA, False)
+        req = event.get_extra(_NATIVE_RESET_REQ_EXTRA)
+        event.set_extra(_NATIVE_RESET_REQ_EXTRA, None)
+        self._native_history_cleared = False
+        try:
+            self._resume_conversation(req)
+        except Exception as exc:  # noqa: BLE001 - 收尾清理失败不阻断发送
+            logger.warning(
+                f"{self._log_prefix(event)} 还原会话归属失败: {type(exc).__name__}"
+            )
+
     async def _handle_empty_takeover(
         self,
         event: AstrMessageEvent,
@@ -2305,7 +2508,13 @@ class ChatMemoryPlugin(Star):
         self._append_general_rules(req)
         event.set_extra(_TAKEOVER_APPLIED_EXTRA, True)
         if self.ct_clear_native_history:
-            await self._safe_reset_history(umo, cid)
+            self._native_history_cleared = await self._reset_native_history(
+                event, cid, req
+            )
+            event.set_extra(_NATIVE_RESET_EXTRA, self._native_history_cleared)
+            event.set_extra(
+                _NATIVE_RESET_REQ_EXTRA, req if self._native_history_cleared else None
+            )
         logger.debug(f"{self._log_prefix(event)} 严格接管 contexts=0：{reason}")
 
     def _warn_invalid_blacklist(self, entries) -> int:
@@ -2437,8 +2646,9 @@ class ChatMemoryPlugin(Star):
         # 单位随模式变：配对模式按轮、混合模式按条。锚点不存在时先取 total+1 个
         # 单位，用它同时完成"判断是否超限"和"定位裁剪点"，不需要额外 COUNT。
         #
-        # 坐标统一是会话内 `seq`（`context_window.row_coord` 只认这个），锚点只在进程
-        # 内存里，读失败时整段重试而不沿用旧坐标。
+        # 坐标是**每个会话各自**的 (created_at, seq)：seq 只在会话内单调，跨会话
+        # 池里把一个会话的 seq 当下界会把量级小的会话整体砍掉（线上事故：私聊上下文
+        # 恒空）。锚点只在进程内存里，读失败时整段重试而不沿用旧坐标。
         window_unit = _UNIT_ROUND if is_pair_only else _UNIT_MESSAGE
 
         def _window_slot() -> tuple[str, WindowPlan]:
@@ -2475,7 +2685,7 @@ class ChatMemoryPlugin(Star):
             fetch_total = window_plan.fetch_limit if window_plan.enabled else limit
 
             async def _query(after):
-                """真正的取数；``after`` 为窗口下界（None = 不限）。"""
+                """真正的取数；``after`` 是 per-session 下界映射（None = 不限）。"""
                 if is_pair_only:
                     # 配对模式：按 user 时间排序整轮，并保持 user/assistant 相邻。
                     # query_rounds_raw 已按 created_at ASC, id ASC 返回，无需再排序。
@@ -2485,7 +2695,7 @@ class ChatMemoryPlugin(Star):
                         blacklist=self._blacklist_entries(),
                         persona_id=persona_id, filter_by_persona=filter_by_persona,
                         skip_recalled=self.ct_recall_skip_context,
-                        after=after,
+                        after_anchors=after,
                     )
                 # 混合模式：按消息数取，块对齐在 advance_anchor 里做（含轮首对齐）。
                 # query_messages_raw 已按全局时间线升序返回，无需再次排序。
@@ -2497,7 +2707,7 @@ class ChatMemoryPlugin(Star):
                     persona_id=persona_id, filter_by_persona=filter_by_persona,
                     exclude_turn_id=exclude_turn_id or None,
                     skip_recalled=self.ct_recall_skip_context,
-                    after=after,
+                    after_anchors=after,
                 )
 
             raw = await _query(window_after)
@@ -2511,18 +2721,24 @@ class ChatMemoryPlugin(Star):
             if is_pair_only:
                 rounds = raw
                 if window_plan.enabled and rounds:
-                    # 超限 → 裁到 low 轮；锚点天然是轮首（每轮的首条就是 user）
-                    head = _row_coord(rounds[0][0]) if rounds else 0
+                    # 超限 → 裁到 low 轮；锚点天然是轮首（每轮的首条就是 user）。
+                    # 锚点按会话分组记（跨会话池里各会话 seq 不可比）。
                     if len(rounds) > window_plan.total:
                         rounds = rounds[-window_plan.low:]
-                        head = _row_coord(rounds[0][0]) if rounds else 0
-                        if head:
-                            window_plan.anchor = head
+                        anchors = _anchors_from_rows(
+                            [rnd[0] for rnd in rounds if rnd]
+                        )
+                        if anchors:
+                            window_plan.anchor = anchors
                             window_plan.advanced = True
-                            self._window_anchors.set(window_key, head)
-                    elif window_plan.anchor is None and head:
-                        window_plan.anchor = head
-                        self._window_anchors.set(window_key, head)
+                            self._window_anchors.set(window_key, anchors)
+                    elif window_plan.anchor is None:
+                        anchors = _anchors_from_rows(
+                            [rnd[0] for rnd in rounds if rnd]
+                        )
+                        if anchors:
+                            window_plan.anchor = anchors
+                            self._window_anchors.set(window_key, anchors)
                 return [msg for rnd in rounds for msg in rnd]
             if window_plan.enabled:
                 raw = advance_anchor(
@@ -2588,6 +2804,36 @@ class ChatMemoryPlugin(Star):
             return "system"
         return str(event.get("type") or "system").strip() or "system"
 
+    async def _collect_image_captions(self, records: list[dict]) -> dict[str, str]:
+        """收集这批记录里所有图片的识图描述（``media_id → 描述``），一次查完。
+
+        没有 caption 表/读失败返回空字典：渲染按无描述走（``<cm_image/>``），
+        不伪造内容。这里的失败只影响"模型看不看得见图的内容"，不影响对话本身，
+        所以记 WARNING 后继续（符合"边界显式降级"的三条件）。
+        """
+        store = getattr(self, "caption_store", None)
+        if store is None or not records:
+            return {}
+        wanted: list[str] = []
+        for record in records:
+            relation = record.get("relation_data")
+            if not isinstance(relation, dict):
+                continue
+            media = relation.get("media")
+            if not isinstance(media, list):
+                continue
+            for item in media:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("kind") or "") != "image":
+                    continue
+                media_id = str(item.get("id") or "").strip()
+                if media_id:
+                    wanted.append(media_id)
+        if not wanted:
+            return {}
+        return await store.get_many(wanted)
+
     def _takeover_normalize(
         self,
         records: list[dict],
@@ -2599,6 +2845,7 @@ class ChatMemoryPlugin(Star):
         target_map: Optional[dict[tuple[str, str], dict]] = None,
         cross_session: bool = False,
         paired_rounds: bool = False,
+        image_captions: Optional[dict[str, str]] = None,
     ) -> list[dict]:
         builder = TakeoverContextBuilder(
             media_kinds=_MEDIA_KINDS,
@@ -2610,6 +2857,7 @@ class ChatMemoryPlugin(Star):
             proactive_status=_LLM_PROACTIVE,
             orphan_status=_LLM_ORPHAN,
             target_map=target_map,
+            image_captions=image_captions,
         )
         return builder.normalize(
             records,
@@ -2621,14 +2869,17 @@ class ChatMemoryPlugin(Star):
 
     @staticmethod
     def _append_general_rules(req: ProviderRequest) -> None:
-        """通用规则（cm_ 结构化标签禁令）无条件追加，且同一请求只加一次。"""
+        """通用规则（cm_ 结构化标签禁令）无条件追加，且同一请求只加一次。
+
+        取图工具那一句**不在这里**：规则提到 ``cm_view_image`` 而工具并不存在，会让
+        模型假装调用或凭空描述图片内容。它由 ``inject_view_image_tool`` 在工具真正
+        挂上之后补，两件事发生在同一个函数里就不会脱节。
+        """
         existing = (getattr(req, "system_prompt", "") or "").strip()
         if CM_GENERAL_RULES in existing:
             return
         req.system_prompt = (
-            f"{existing}\n\n{CM_GENERAL_RULES}"
-            if existing
-            else CM_GENERAL_RULES
+            f"{existing}\n\n{CM_GENERAL_RULES}" if existing else CM_GENERAL_RULES
         )
 
     @staticmethod
@@ -2730,14 +2981,84 @@ class ChatMemoryPlugin(Star):
             return ""
         return f"{platform_id}:{message_type}:{session_id}"
 
-    async def _safe_reset_history(self, umo: str, cid: str):
-        try:
-            await self.context.conversation_manager.update_conversation(
-                umo, conversation_id=cid, history=[]
-            )
-        except Exception as e:
-            # 只记异常类型：异常串可能带出待写入的 history 正文
-            logger.warning(f"{self._log_prefix()} 清理 native history 失败: {type(e).__name__}")
+    def _conversation_cid(self, conversation: Any, fallback: str) -> str:
+        """本轮绑定的 conversation id；拿不到就用入参 cid。
+
+        AstrBot 4.30 起 ``req.conversation.revision`` 落地了本轮运行前读取的版本，
+        清史必须按这同一份 cid 走，避免"清的是别的对话"。
+        """
+        return str(getattr(conversation, "cid", "") or "") or fallback
+
+    async def _reset_native_history(
+        self, event: AstrMessageEvent, cid: str, req: ProviderRequest
+    ) -> bool:
+        """清空 AstrBot 原生历史，返回是否**确认**清空成功。
+
+        宿主带对话事件存储（AstrBot 4.30+）时，主 runner 会在 ``on_llm_request``
+        执行前按当次对话快照建好 writer，快照里的位置（``leaf_event_id``）此后不再
+        刷新，每次提交都拿它当期望值。插件在这个钩子里写历史——``update_conversation``
+        在 4.30 上同样走事件存储、同样改位置——会让 writer 的期望值失效，紧接着的
+        ``start_turn`` 必抛 ``ConversationConflictError``，整轮失败。
+
+        4.30 的处理是"先把本轮让出去，收尾时再清掉"：
+
+        1. ``req.conversation`` 置 None：builder 只在这上面非空时才建 writer，本轮
+           不建 writer，也就不存在会失效的乐观锁；
+        2. 真正的清空交给 ``_resume_conversation``：Agent 收尾钩子发生在宿主写回历史
+           之前，那时还回 cid 并把 ``req.contexts`` 置空，宿主写回的就是空历史。
+
+        本轮 LLM 用的是接管后的 CM 上下文（``req.contexts`` 已由调用方替换），
+        所以"本轮不写回 native"不影响模型看到什么，也不会变成两份历史。
+        """
+        if not has_event_store():
+            try:
+                await self.context.conversation_manager.update_conversation(
+                    event.unified_msg_origin, conversation_id=cid, history=[]
+                )
+            except Exception as e:
+                # 只记异常类型：异常串可能带出待写入的 history 正文
+                logger.warning(
+                    f"{self._log_prefix()} 清理 native history 失败: {type(e).__name__}"
+                )
+                return False
+            return True
+
+        conversation = getattr(req, "conversation", None)
+        if conversation is None:
+            # 没有绑定对话：builder 本来就不会建 writer，直接按旧方式清掉
+            try:
+                await self.context.conversation_manager.update_conversation(
+                    event.unified_msg_origin, conversation_id=cid, history=[]
+                )
+            except Exception as e:
+                logger.warning(
+                    f"{self._log_prefix()} 清理 native history 失败: {type(e).__name__}"
+                )
+                return False
+            return True
+
+        self._deferred_conversation = conversation
+        req.conversation = None
+        return True
+
+    def _resume_conversation(self, req: ProviderRequest) -> None:
+        """把 ``_reset_native_history`` 让出去的对话还回来（本轮收尾）。
+
+        ``req`` 由 ``release_native_history_reset`` 经事件 extra 取回——它在 runner
+        的私有属性上，钩子拿不到。
+        """
+        if req is None:
+            self._deferred_conversation = None
+            return
+        deferred = self._deferred_conversation
+        self._deferred_conversation = None
+        if deferred is not None:
+            req.conversation = deferred
+        if not self._native_history_cleared:
+            return
+        # 已清过 native history：宿主随后的写回应当是空历史，不能让本轮 CM 上下文
+        # 顺着写回路径又落进 native。
+        req.contexts = []
 
     # ── 捕获 BOT 回复 + 检测 reset/new ──────────────────
 
@@ -3974,6 +4295,7 @@ class ChatMemoryPlugin(Star):
             )
 
         mixed_mode = set(self.ct_llm_status_filter) != {_LLM_SUCCESS}
+        image_captions = await self._collect_image_captions(records)
         result = self._takeover_normalize(
             records,
             umo,
@@ -3981,6 +4303,7 @@ class ChatMemoryPlugin(Star):
             max_chars=self.ct_max_context_chars,
             current_user_id=user_id,
             full_group=effective_full_group,
+            image_captions=image_captions,
             cross_session=effective_cross_session(
                 self.ct_cross_session,
                 umo,

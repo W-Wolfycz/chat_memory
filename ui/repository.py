@@ -174,6 +174,10 @@ class DatabaseAccessInfo:
     modified_at: str
     tool_table_present: bool
     media_table_present: bool
+    # 合并源物化状态：degraded 表示 TEMP 副本建不起来，每次查询都在现算（慢十几倍）。
+    # 必须透出，否则页面"能查但很卡"在界面上找不到任何原因。
+    merged_cache: str
+    merged_cache_error: str
 
 
 class ChatMemoryRepository:
@@ -207,6 +211,8 @@ class ChatMemoryRepository:
         self._merged_key: tuple | None = None
         self._merged_ready = False
         self._merged_built_at = 0.0
+        # 最近一次物化失败的异常类型（空串＝正常）；用于"同一故障只报一次 WARNING"
+        self._merged_failure = ""
         # 锁定快照：进 UI 时锁住当时的库状态，之后不再随写入重建（点刷新才重来）。
         # 这正是查询台的语义——"我正在看这一刻的数据"。
         self._snapshot_locked = False
@@ -540,6 +546,7 @@ class ChatMemoryRepository:
             if time.time() - self._merged_built_at < _MERGED_REBUILD_MIN_SEC:
                 return True
         ready = False
+        failure = ""
         try:
             connection.execute("PRAGMA query_only = OFF")
             try:
@@ -559,8 +566,17 @@ class ChatMemoryRepository:
                 ready = True
             finally:
                 connection.execute("PRAGMA query_only = ON")
-        except sqlite3.DatabaseError:
-            ready = False
+        except sqlite3.DatabaseError as exc:
+            # 建不出来就走内联源（结果一样、只是每次查询多付 0.5s+）。这条降级
+            # 以前完全无声：页面上"能查但很慢"，运维查不到原因。只记首次与
+            # 指纹变化时的 WARNING，避免每条查询刷屏。
+            failure = type(exc).__name__
+            if self._merged_failure != failure:
+                logger.warning(
+                    "[ChatMemoryUI] 合并源物化失败，退回内联查询（功能正常但会明显变慢）: %s",
+                    failure,
+                )
+        self._merged_failure = failure
         self._merged_key = key
         self._merged_ready = ready
         self._merged_built_at = time.time()
@@ -747,6 +763,8 @@ class ChatMemoryRepository:
             ).isoformat(),
             tool_table_present=tool_table_present,
             media_table_present=media_table_present,
+            merged_cache="degraded" if self._merged_failure else "ok",
+            merged_cache_error=self._merged_failure,
         )
 
     def _health_query(self, connection: sqlite3.Connection) -> dict[str, Any]:
@@ -1936,8 +1954,18 @@ class ChatMemoryRepository:
     ) -> dict[str, Any]:
         raw_content = str(row["content"] or "")
         nickname = self._resolved_nickname(row, sender_name)
-        relation_data = _parse_relation_data(_row_value(row, "relation_data"))
-        content_kind = _parse_content_kind(row["content_kind"])
+        relation_data, relation_damage = _parse_relation_data_checked(
+            _row_value(row, "relation_data")
+        )
+        content_kind, kind_damage = _parse_content_kind_checked(row["content_kind"])
+        # 损坏必须被看见：坏 JSON 会被渲染成"没有 @/没有媒体/没有引用"，
+        # 页面与正常消息完全同形（静默失效）。标记随响应带回，前端展示 warning。
+        content_damage = [d for d in (kind_damage, relation_damage) if d]
+        if content_damage:
+            logger.warning(
+                "[ChatMemoryUI] 记录数据损坏: record_id=%s kind=%s",
+                _row_value(row, "id"), ",".join(content_damage),
+            )
         rendered_content = _render_content(
             raw_content, relation_data, content_kind, media_archive=media_archive
         )
@@ -2003,6 +2031,9 @@ class ChatMemoryRepository:
             "content": rendered_content,
             "content_template": raw_content,
             "content_truncated": truncated,
+            # 空列表＝数据完好；非空时前端必须显示"这条记录的数据有损坏"，
+            # 否则 @/媒体/引用结构消失与"本来就没有"在页面上无法区分。
+            "content_damage": content_damage,
             "umo": str(row["umo"]),
             "conversation_id": str(row["conversation_id"]),
             "user_id": str(row["user_id"]),
@@ -2134,28 +2165,67 @@ def _count_map(
     return result
 
 
+# 损坏标记：解析失败时**返回值的走形**必须能被上层看见（写进响应、记 WARNING）。
+# 空串＝正常；取值见 _DAMAGE_*，渲染层据此给这条记录打可见标记。
+DAMAGE_KIND_JSON = "content_kind_unparsable"
+DAMAGE_KIND_SHAPE = "content_kind_not_list"
+DAMAGE_RELATION_JSON = "relation_data_unparsable"
+DAMAGE_RELATION_SCHEMA = "relation_data_unknown_schema"
+# 旧扁平结构（无 ``v``、只有 at_id/reply_id/forward_id）：**不是损坏**，是
+# 2.1 之前 ``_merge_link_ids`` 早期版本写下的形态（线上 506 行）。按链接原样
+# 读出，绝不能当解析失败丢掉——那会让这 506 条的引用/转发链接在页面上消失。
+_LEGACY_LINK_KEYS = ("at_id", "reply_id", "forward_id")
+
+
 def _parse_content_kind(value: Any) -> list[str]:
+    return _parse_content_kind_checked(value)[0]
+
+
+def _parse_content_kind_checked(value: Any) -> tuple[list[str], str]:
+    """→ ``(kinds, damage)``。坏值不抛（一条坏行不能拖垮整页），但要报出来。"""
     try:
         parsed = json.loads(value) if isinstance(value, str) else value
     except (TypeError, json.JSONDecodeError):
-        return []
+        return [], DAMAGE_KIND_JSON
     if not isinstance(parsed, list):
-        return []
-    return [str(item) for item in parsed if isinstance(item, str)]
+        return [], DAMAGE_KIND_SHAPE
+    return [str(item) for item in parsed if isinstance(item, str)], ""
 
 
 def _parse_relation_data(value: Any) -> dict[str, Any] | None:
+    return _parse_relation_data_checked(value)[0]
+
+
+def _parse_relation_data_checked(value: Any) -> tuple[dict[str, Any] | None, str]:
+    """→ ``(relation, damage)``；旧扁平结构按链接读回且**不算**损坏。"""
     if not value:
-        return None
+        return None, ""
     if isinstance(value, dict):
         parsed = value
     else:
         try:
             parsed = json.loads(str(value))
         except (TypeError, json.JSONDecodeError):
-            return None
-    if not isinstance(parsed, dict) or parsed.get("v") != 1:
-        return None
+            return None, DAMAGE_RELATION_JSON
+    if not isinstance(parsed, dict):
+        return None, DAMAGE_RELATION_SCHEMA
+    if parsed.get("v") != 1:
+        legacy = {
+            key: str(parsed.get(key) or "").strip()
+            for key in _LEGACY_LINK_KEYS
+            if str(parsed.get(key) or "").strip()
+        }
+        if not legacy:
+            # 既没有版本号也没有任何认得的字段：这份数据确实不可解释
+            return None, DAMAGE_RELATION_SCHEMA
+        return {
+            "v": 1,
+            "mentions": [],
+            "reply": None,
+            "media": [],
+            "event": None,
+            **legacy,
+        }, ""
     mentions = parsed.get("mentions")
     if not isinstance(mentions, list):
         mentions = []
@@ -2177,11 +2247,11 @@ def _parse_relation_data(value: Any) -> dict[str, Any] | None:
     }
     # at_id/reply_id/forward_id 在合并存储里不是列（写进 relation_data 了）：原样带出来，
     # 让渲染层按同一套字段取值。
-    for key in ("at_id", "reply_id", "forward_id"):
+    for key in _LEGACY_LINK_KEYS:
         value = str(parsed.get(key) or "").strip()
         if value:
             result[key] = value
-    return result
+    return result, ""
 
 
 def _relation_link(relation_data: Any, key: str) -> str | None:

@@ -92,16 +92,27 @@ async def _mirror_record_payload(
 
 
 async def _collect_media_rows(session, where: str, params: dict) -> list[dict]:
-    """取待删归档行（file_name + created_at），供调用方删物理文件。
+    """取待删归档行（media_id + file_name + created_at）。
 
     必须在**同一个事务**里、删行之前取：先提交删行再取会漏掉刚落库的行，
     取不到就等于文件永久留在磁盘上。``where`` 只接受本模块内写死的条件片段。
+
+    **一定要带上 ``media_id``**：调用方删完归档行还要按它清掉对应的图片描述
+    （``chat_memory_media_archive_caption``）。少了这一列，`/reset` 与
+    ``auto_cleanup_days`` 两条最常见的删图路径就清不掉描述——归档行和文件都没了，
+    描述表里却留下一条再也无法被引用的孤儿，只增不减。
     """
     result = await session.execute(
-        text(f"SELECT file_name, created_at FROM chat_memory_media_archive WHERE {where}"),
+        text(
+            "SELECT media_id, file_name, created_at "
+            f"FROM chat_memory_media_archive WHERE {where}"
+        ),
         params,
     )
-    return [{"file_name": row[0], "created_at": row[1]} for row in result.fetchall()]
+    return [
+        {"media_id": row[0], "file_name": row[1], "created_at": row[2]}
+        for row in result.fetchall()
+    ]
 
 
 async def _preserve_shadow_tables(conn, recorded: str) -> list[str]:
@@ -1462,7 +1473,7 @@ class DBManager:
         exclude_turn_id: Optional[str] = None,
         skip_recalled: bool = False,
         blacklist: Optional[list[str]] = None,
-        after: Optional[int] = None,
+        after_anchors: Optional[dict[str, tuple[str, int]]] = None,
     ) -> list[dict]:
         """takeover 混合模式：按条件取消息（scope 语义与公开查询一致）。"""
         scope_cond, scope_param = _scope_filter(
@@ -1483,7 +1494,7 @@ class DBManager:
                 filter_by_persona=filter_by_persona,
                 exclude_turn_id=exclude_turn_id or None,
                 skip_recalled=skip_recalled,
-                after_seq=after,
+                after_anchors=after_anchors,
             )
 
     async def query_rounds_raw_v2(
@@ -1500,7 +1511,7 @@ class DBManager:
         filter_by_persona: bool = False,
         skip_recalled: bool = False,
         blacklist: Optional[list[str]] = None,
-        after: Optional[int] = None,
+        after_anchors: Optional[dict[str, tuple[str, int]]] = None,
     ) -> list[list[dict]]:
         """takeover 配对模式：按条件取轮次。
 
@@ -1526,7 +1537,7 @@ class DBManager:
                 persona_id=persona_id,
                 filter_by_persona=filter_by_persona,
                 skip_recalled=skip_recalled,
-                after_seq=after,
+                after_anchors=after_anchors,
             )
 
 

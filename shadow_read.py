@@ -202,6 +202,7 @@ def _filter_conditions(
     until: Optional[datetime],
     after_id: Optional[int],
     after_seq: Optional[int] = None,
+    after_anchors: Optional[dict[str, tuple[str, int]]] = None,
 ) -> tuple[list[str], dict, tuple[str, ...]]:
     """公共 WHERE 片段（消息级 + 参与行级），参数名与对外查询一一对应。"""
     conditions = ["deleted_at IS NULL"]
@@ -209,11 +210,40 @@ def _filter_conditions(
     expanding: list[str] = []
 
     if after_seq is not None:
-        # cache 友好窗口的锚点：``seq`` 是会话内只增序号，窗口起点固定在这里，
-        # 块内不移动 → 前缀稳定。与 ``after_id``（keyset 增量游标）语义不同，
-        # 两者互斥使用。
+        # cache 友好窗口的锚点（**单会话**场景）：``seq`` 是会话内只增序号，
+        # 窗口起点固定在这里，块内不移动 → 前缀稳定。与 ``after_id``（keyset
+        # 增量游标）语义不同，两者互斥使用。
         conditions.append("seq >= :after_seq")
         params["after_seq"] = int(after_seq)
+    if after_anchors:
+        # cache 友好窗口的锚点（**跨会话池**）：每个会话各自记下界，展开成
+        # OR 组。为什么不能只用一个全局坐标：``seq`` 只在会话内单调（实测私聊
+        # 到 48、群聊到 11710），拿合并池的中位 seq 当全局下界会把量级小的会话
+        # 整个过滤掉（线上事故：私聊上下文里一条自己的历史都没有）。
+        # 用 ``(created_at, seq)`` 行值比较：created_at 全局可比、seq 破平（同微秒
+        # 并发写入时会撞），且会话内两者并不同序，所以必须成对比较。
+        #
+        # **未被锚点覆盖的会话必须放行**：池子里新冒出来的会话（或裁剪那一刻
+        # 恰好没有消息的会话）不在映射里，若被 OR 组排除掉，等于静默把它拉黑。
+        clauses = []
+        for index, (session_id, (created_at, seq)) in enumerate(
+            sorted(after_anchors.items())
+        ):
+            sid_key = f"anc_sid_{index}"
+            ts_key = f"anc_ts_{index}"
+            seq_key = f"anc_seq_{index}"
+            clauses.append(
+                f"(session_id = :{sid_key} AND (created_at, seq) >= (:{ts_key}, :{seq_key}))"
+            )
+            params[sid_key] = session_id
+            params[ts_key] = created_at
+            params[seq_key] = int(seq)
+        covered = " OR ".join(clauses)
+        # 用 NOT IN + 字面量以外的绑定参数，避免 SQL 注入面（会话号来自数据库）。
+        not_covered = "session_id NOT IN (" + ", ".join(
+            f":{f'anc_sid_{i}'}" for i in range(len(after_anchors))
+        ) + ")"
+        conditions.append(f"(({covered}) OR {not_covered})")
     if skip_recalled:
         conditions.append("recalled_at IS NULL")
     if role_filter:
@@ -281,6 +311,7 @@ async def fetch_messages(
     from_oldest: bool = False,
     after_id: Optional[int] = None,
     after_seq: Optional[int] = None,
+    after_anchors: Optional[dict[str, tuple[str, int]]] = None,
     collapse_turns: bool = True,
     extra_conditions: Optional[list[str]] = None,
     extra_params: Optional[dict] = None,
@@ -297,7 +328,7 @@ async def fetch_messages(
         role_filter=role_filter, persona_id=persona_id,
         filter_by_persona=filter_by_persona, exclude_turn_id=exclude_turn_id,
         skip_recalled=skip_recalled, since=since, until=until, after_id=after_id,
-        after_seq=after_seq,
+        after_seq=after_seq, after_anchors=after_anchors,
     )
     conditions.append(f"({scope_cond})")
     if cid:
@@ -544,6 +575,7 @@ async def fetch_rounds(
     from_oldest: bool = False,
     after_id: Optional[int] = None,
     after_seq: Optional[int] = None,
+    after_anchors: Optional[dict[str, tuple[str, int]]] = None,
 ) -> list[list[dict]]:
     """配对查询：每轮 ``[user_dict, assistant_dict]``（assistant 侧是合并后的完整回复）。"""
     wanted = max(1, min(1000, int(limit_rounds)))
@@ -556,6 +588,7 @@ async def fetch_rounds(
         persona_id=persona_id, filter_by_persona=filter_by_persona,
         skip_recalled=skip_recalled, since=since, until=until,
         from_oldest=from_oldest, after_id=after_id, after_seq=after_seq,
+        after_anchors=after_anchors,
     )
     turn_ids = [str(row.get("turn_id") or "") for row in user_rows]
     if not any(turn_ids):

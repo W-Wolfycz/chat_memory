@@ -7,6 +7,7 @@ from typing import Optional
 
 from .models import K_SYSTEM as _K_SYSTEM
 from .relation_codec import build_event_sentence as _build_event_sentence
+from .relation_codec import image_label
 from .qq_face import face_name as _face_name
 
 
@@ -38,10 +39,22 @@ CM_GENERAL_RULES = """[ChatMemory 通用规则]
 - 默认所有 user 消息都是成员发言，除非被 <cm_event> 包裹。
 - <cm_emoji>名称</cm_emoji> 表示该位置有一个 QQ 表情，标签内是表情的中文名
   （如「问号脸」「呲牙」）：它与周围文字一样属于发言内容，是语气的一部分。
-- <cm_image/> / <cm_video/> / <cm_voice/> / <cm_file/> / <cm_forward/> 表示该消息
-  携带的媒体占位（标签名即类型；文件带文件名，如 <cm_file name="报告.pdf"/>），
-  同样不是可输出的文本；类型无法识别时用 <cm_unknown/> 兜底。需要发送媒体时
-  请使用工具。"""
+- <cm_video/> / <cm_voice/> / <cm_file/> / <cm_forward/> 表示该消息携带的媒体占位
+  （标签名即类型；文件带文件名，如 <cm_file name="报告.pdf"/>），同样不是可输出的
+  文本；类型无法识别时用 <cm_unknown/> 兜底。需要发送媒体时请使用工具。
+- <cm_image id="...">描述</cm_image> 表示该位置有一张图片，标签内是它的内容描述，
+  可以直接当作你看到的内容来理解和使用；没有描述时写成 <cm_image id="..."/>，
+  表示有这张图但没生成描述。图片本体不在上下文里，描述不够用时再按下面说的取图。
+  这套标签只出现在你的上下文里：回复中不要写出标签本身，也不要把 id 抄进回复；
+  和用户说话时用「那张图」「你发的截图」之类的说法指代即可。"""
+
+
+CM_IMAGE_VIEW_RULE = """- 取图是要花额度的动作，不是看到无描述标签就做的默认动作：只有这张图确实与当前
+  要回答的问题相关，且不看清就无法准确回答时，才调用 cm_view_image。图片只是群聊
+  背景、与当前问题无关时不取图，也不必提它。调用时 id 从标签里原样复制，不要截断、
+  改写或凭记忆拼写；工具报找不到该 id 通常是你抄错了，先核对，不要据此断定图片丢了。
+  这个工具只在你能直接看图时才有用：看不到图就不要调用它，如实说看不到原图，
+  不要凭描述编造图像内容。"""
 
 
 FULL_GROUP_CONTEXT_INSTRUCTION = """[ChatMemory 群聊历史解释规则]
@@ -69,6 +82,9 @@ CROSS_SESSION_SOURCE_MARKER_PREFIX = '<cm_source n="'
 # 组件本身，直接丢弃会让 LLM 误以为消息不存在；至少以占位标签保留存在感。
 # 使用 <cm_*> 标签形式（而非 [图片] 方括号或裸词）：归入统一注入协议，
 # 通用规则已禁止输出任何 cm_ 标签，输出侧清洗会整元素删除模仿残留。
+# 注意 "image" 只是**无 id 时的兜底**：正常渲染走 image_label()，输出
+# <cm_image id="...">描述</cm_image> 或 <cm_image id="..."/>。这里不带 id 是因为
+# 拿不到 media 条目（旧数据/结构异常），不是设计上的目标形态。
 MEDIA_PLACEHOLDER_LABELS = {
     "image": "<cm_image/>",
     "video": "<cm_video/>",
@@ -228,8 +244,11 @@ class TakeoverContextBuilder:
         current_umo: str = "",
         cross_session: bool = False,
         paired_rounds: bool = False,
+        image_captions: Optional[dict[str, str]] = None,
     ) -> None:
         self.media_kinds = set(media_kinds)
+        # media_id → 识图描述。渲染时始终带 id（模型靠它取原图），描述可有可无。
+        self.image_captions = dict(image_captions or {})
         self.current_user_id = str(current_user_id or "").strip()
         self.full_group = bool(full_group)
         self.cross_session = bool(cross_session)
@@ -371,6 +390,9 @@ class TakeoverContextBuilder:
                 content = strip_cm_xml_tags(content)
             # 媒体占位：纯媒体消息以占位文本呈现，混合消息在文本后补缺失占位。
             content = self._with_media_placeholders(record, content)
+            # 混合消息里 storage 已把 ⟦CM_IMAGE:n⟧ 渲染成无描述的 <cm_image/>；
+            # 按 media 顺序逐处换成带描述的版本（有 caption 才换，否则原样保留）。
+            content = self._apply_image_captions(record, content)
             llm_status = record.get("llm_status", "")
             is_solo = (
                 role == "assistant"
@@ -445,6 +467,48 @@ class TakeoverContextBuilder:
         sentence = self._event_sentence(event)
         return f'<cm_event type="{_xml_escape(event_type)}">{sentence}</cm_event>'
 
+    def _apply_image_captions(self, record: dict, content: str) -> str:
+        """把正文里已有的 ``<cm_image/>`` 按 media 顺序换成带 id（和描述）的版本。
+
+        storage 层渲染时还没有 caption，所以到这一层补：第 n 个 ``<cm_image/>``
+        对应 ``media`` 里第 n 个 image 条目。**无论有没有描述都要换**——``id`` 是模型
+        调 ``cm_view_image`` 取原图的唯一凭据，缺了它工具就够不着图（而"没描述"
+        恰恰是最需要取图的情形）。没有描述时输出 ``<cm_image id="..."/>``。
+        """
+        if "<cm_image/>" not in content:
+            return content
+        relation = record.get("relation_data")
+        media = relation.get("media") if isinstance(relation, dict) else None
+        if not isinstance(media, list):
+            return content
+        images = [
+            item
+            for item in media
+            if isinstance(item, dict) and str(item.get("kind") or "") == "image"
+        ]
+        if not images:
+            return content
+
+        # 逐处替换：第 n 个 <cm_image/> 对应 media 里第 n 个 image 条目。
+        def replacer() -> "callable":
+            state = {"index": 0}
+
+            def inner(_match: re.Match[str]) -> str:
+                index = state["index"]
+                state["index"] = index + 1
+                if index >= len(images):
+                    return "<cm_image/>"
+                item = images[index]
+                media_id = str(item.get("id") or "").strip()
+                caption = str(
+                    self.image_captions.get(media_id) or ""
+                ).strip()
+                return image_label(item, caption)
+
+            return inner
+
+        return re.sub(r"<cm_image/>", replacer(), content)
+
     def _with_media_placeholders(self, record: dict, content: str) -> str:
         """给媒体内容补可读占位。
 
@@ -470,6 +534,22 @@ class TakeoverContextBuilder:
             elif kind == "file":
                 # 文件带文件名：<cm_file name="报告.pdf"/>，让 LLM 知道发了什么文件
                 label = self._file_label_of(record) or label
+            elif kind == "image":
+                # 图片带 id 与可选描述：<cm_image id="...">一张截图…</cm_image>。
+                # 没有描述时输出 <cm_image id="..."/>——不伪造内容，但 id 必须留着给工具用。
+                #
+                # 两个坑：
+                # ① **正文里已经有 `<cm_image` 时不能再补**。混合消息的正文是
+                #    `render_content_template` 渲染出来的，图片位置已经是 `<cm_image/>`，
+                #    由 `_apply_image_captions` 按 media 顺序回填 id 与描述；这里再追加
+                #    一遍就会让同一张图出现两次（比对完整标签字面会失效：标签带 id 和
+                #    长描述，正文里是裸 `<cm_image/>`）。
+                # ② **纯媒体多图要逐张补**。只补第一张会让其余的图连 id 都不留，
+                #    模型既不知道它存在、也取不回来。
+                if "<cm_image" in (content or ""):
+                    continue
+                labels.extend(self._image_labels_of(record))
+                continue
             if label not in content:
                 labels.append(label)
         if not labels:
@@ -498,6 +578,29 @@ class TakeoverContextBuilder:
                 return f'<cm_emoji>{_xml_escape(name, quote=True)}</cm_emoji>'
             return ""
         return ""
+
+    def _image_labels_of(self, record: dict) -> list[str]:
+        """纯媒体路径的 image 占位：**每张图一个标签**。
+
+        ``<cm_image id="...">描述</cm_image>``，没有描述时 ``<cm_image id="..."/>``。
+
+        **必须逐张返回**：一次连发两张图（无文字）时只补第一张，第二张既不出现
+        也没有 id，模型完全不知道它存在、也取不回来——而这是 caption 为空、最需要
+        靠 id 让模型自己取图的场景。混合消息不走这里（正文已有 ``<cm_image/>``，
+        由 ``_apply_image_captions`` 按位置回填）。
+        """
+        relation = record.get("relation_data")
+        media = relation.get("media") if isinstance(relation, dict) else None
+        if not isinstance(media, list):
+            return [MEDIA_PLACEHOLDER_LABELS["image"]]
+        labels: list[str] = []
+        for item in media:
+            if not isinstance(item, dict) or str(item.get("kind") or "") != "image":
+                continue
+            media_id = str(item.get("id") or "").strip()
+            caption = str(self.image_captions.get(media_id) or "").strip()
+            labels.append(image_label(item, caption))
+        return labels or [MEDIA_PLACEHOLDER_LABELS["image"]]
 
     @staticmethod
     def _file_label_of(record: dict) -> str:

@@ -151,6 +151,7 @@ class MediaArchiver:
         include_video: bool,
         retention_days: int,
         max_total_mb: int,
+        caption_store=None,
     ):
         self.db = db
         self.data_dir = Path(data_dir)
@@ -158,6 +159,9 @@ class MediaArchiver:
         self.include_video = bool(include_video)
         self.retention_days = max(1, int(retention_days or 30))
         self.max_total_bytes = max(64, int(max_total_mb or 2048)) * 1024 * 1024
+        # 归档行被清理时同步删掉对应的图片描述，否则 caption 表只增不减
+        # （无人引用的行会永远留着，成为无界增长）。为 None 时跳过。
+        self.caption_store = caption_store
         self.media_dir = self.data_dir / "media"
         self.tmp_dir = self.media_dir / ".tmp"
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAX)
@@ -438,6 +442,22 @@ class MediaArchiver:
                 pass
         if kept:
             logger.debug("[ChatMemory] 媒体文件被其它归档行共用，保留 %d 个", kept)
+        # 归档行此刻已被 delete_media_archive_by_ids 删掉，description 失去宿主。
+        # 不清的话 caption 表只增不减（每条几十到几千字节），随保留期清理不断累积。
+        if self.caption_store is not None:
+            media_ids = [
+                str(row.get("media_id") or "")
+                for row in rows or []
+                if row.get("media_id")
+            ]
+            if media_ids:
+                try:
+                    await self.caption_store.delete_many(media_ids)
+                except Exception as exc:  # noqa: BLE001 - 清理失败下次继续
+                    logger.warning(
+                        "[ChatMemory] 清理图片描述失败（下次清理会重试）: %s",
+                        type(exc).__name__,
+                    )
         return deleted
 
     async def dedup_existing(

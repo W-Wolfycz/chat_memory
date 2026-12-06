@@ -22,6 +22,7 @@ const state = {
   listMediaUrls: [],
   groupNames: {},
   groupNamesLoaded: false,
+  groupNamesNotified: false,
   voiceAudio: null,
   voiceUrls: [],
   voicePlayingId: null,
@@ -572,6 +573,13 @@ function showToast(message, type = '') {
   window.setTimeout(() => toast.remove(), 3600);
 }
 
+function notifyGroupNamesDegraded(detail) {
+  // 群名降级只提示一次（每次页面加载）：重复弹窗会盖住真正重要的错误
+  if (state.groupNamesNotified) return;
+  state.groupNamesNotified = true;
+  showToast(`群名不可用，会话显示为群号：${detail}`, 'warn');
+}
+
 function setDatabaseState(database, error = '') {
   const dot = $('#sidebar-status-dot');
   const text = $('#sidebar-status-text');
@@ -599,6 +607,17 @@ function setDatabaseState(database, error = '') {
     dot.classList.add('ok');
     text.textContent = 'WAL 感知只读';
     banner.classList.add('hidden');
+  }
+  // 物化副本建不起来：功能正常但每次查询都在现算（慢十几倍）。页面不提示的话，
+  // 用户只会觉得"今天查询台特别卡"，运维也无从得知。
+  if (database.merged_cache === 'degraded') {
+    dot.classList.remove('ok');
+    dot.classList.add('warning');
+    $('#database-banner-title').textContent = '查询加速不可用（结果正确但很慢）';
+    $('#database-banner-copy').textContent =
+      `合并源物化失败，每次查询都在现算${database.merged_cache_error ? `（${database.merged_cache_error}）` : ''}。详情见服务端日志。`;
+    banner.classList.add('warning');
+    banner.classList.remove('hidden');
   }
 }
 
@@ -732,6 +751,7 @@ function resetDataSourceState() {
   // 群名是"按库现查"的：换库后不清会继续显示上一个库的群名（同一群号在别的库里可能不存在）
   state.groupNames = {};
   state.groupNamesLoaded = false;
+  state.groupNamesNotified = false;
   state.lastQuery = null;
   state.lastToolQuery = null;
   state.page = 1;
@@ -930,10 +950,16 @@ async function hydrateGroupNames(root) {
     try {
       const data = unwrap(await apiGet('group-names'));
       state.groupNames = (data && data.groups) || {};
+      // 后端显式报告降级（加载失败 / 平台没有返回群名）时提示一次：
+      // 界面回落显示群号与"本来就没有群名"看起来一样，不提示就查不到原因。
+      if (data && data.degraded) {
+        notifyGroupNamesDegraded(data.detail || data.degraded);
+      }
     } catch (error) {
       // 失败要回滚标记：否则一次网络抖动会让本页后续所有列表都不再补群名。
       state.groupNames = {};
       state.groupNamesLoaded = false;
+      notifyGroupNamesDegraded('群名接口请求失败');
     }
   }
   chips.forEach((chip) => {
@@ -944,6 +970,22 @@ async function hydrateGroupNames(root) {
       chip.title = `${chip.dataset.label} · ${name}`;
     }
   });
+}
+
+// 损坏标记：后端 content_damage 非空表示这条记录的 JSON 坏了。
+// 坏值的渲染结果与"本来就没有 @" 完全同形，不标出来等于让人误判数据完整。
+const DAMAGE_LABELS = {
+  content_kind_unparsable: '内容类型 JSON 损坏',
+  content_kind_not_list: '内容类型不是列表',
+  relation_data_unparsable: '关系数据 JSON 损坏',
+  relation_data_unknown_schema: '关系数据结构未知',
+};
+
+function damageBadge(record) {
+  const damage = Array.isArray(record.content_damage) ? record.content_damage : [];
+  if (!damage.length) return '';
+  const text = damage.map((code) => DAMAGE_LABELS[code] || code).join('、');
+  return `<span class="badge warn" title="这条记录的数据解析失败：${escapeHtml(text)}">数据损坏</span>`;
 }
 
 // 高级模式：同一轮的消息共用一个配对号（列表里第几个轮次），user/assistant 一致
@@ -1025,6 +1067,7 @@ function renderRecords(items, keyword) {
       ...subtypeBadges(record),
       chatChip,
       record.recalled ? '<span class="badge recalled">已撤回</span>' : '',
+      damageBadge(record),
       ...advancedBadges(record),
     ].filter(Boolean).join('');
     const replyView = record.reply_view;

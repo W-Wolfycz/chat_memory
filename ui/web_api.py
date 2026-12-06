@@ -178,14 +178,39 @@ class ChatMemoryUiWebApi:
         return await self._call(self.repository.personas)
 
     async def group_names(self):
-        """群号 → 群名（现查，不落库）；拿不到就返回空表，前端保持原样。"""
+        """群号 → 群名（现查，不落库）；拿不到就返回空表 + 失败原因。
+
+        群名是展示糖，失败不阻断页面；但**不能静默**——界面回落显示群号时，
+        运维必须能从响应里的 ``degraded`` 与服务端 WARNING 知道"是拿不到，不是没有"。
+        """
         if self.group_names_loader is None:
-            return _ok({"groups": {}})
+            # 插件没接线（只读部署/测试）：同样不可静默，否则"界面只有群号"永远没解释
+            return _ok({
+                "groups": {},
+                "degraded": "group_names_unwired",
+                "detail": "群名加载器未接入",
+            })
         try:
             mapping = await self.group_names_loader()
-        except Exception:  # noqa: BLE001 - 群名只是展示糖：拿不到就返回空表
-            return _ok({"groups": {}})
-        return _ok({"groups": dict(mapping or {})})
+        except Exception as exc:  # noqa: BLE001 - 群名只是展示糖：拿不到就返回空表
+            logger.warning(
+                "[ChatMemoryUI] 群名加载失败（界面回落显示群号）: %s",
+                type(exc).__name__,
+            )
+            return _ok({
+                "groups": {},
+                "degraded": "group_names_unavailable",
+                "detail": f"群名加载失败：{type(exc).__name__}",
+            })
+        groups = dict(mapping or {})
+        if not groups:
+            # 空表本身是合法结果（Bot 不在群/客户端不支持），但要和"有名字"区分开
+            return _ok({
+                "groups": {},
+                "degraded": "group_names_empty",
+                "detail": "平台没有返回任何群名（Bot 不在群或客户端不支持 get_group_list）",
+            })
+        return _ok({"groups": groups, "degraded": "", "detail": ""})
 
     async def media(self, media_id):
         """媒体二进制端点：默认返回原始字节；``?as=base64`` 返回内联 JSON。"""

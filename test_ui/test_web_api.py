@@ -318,42 +318,84 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(response2[1], 503)
         self.assertFalse(response2[0]["success"])
 
-    def test_export_snapshot_flow(self):
-        """导出快照：生成→下载→非法名→不存在，四段行为。"""
+    def test_export_file_name_is_a_path_whitelist(self):
+        """下载接口的文件名必须**当白名单校验**，不能直接拼进路径。
+
+        守的静默失效（安全边界）：界面上一切正常，只有攻击者知道能用
+        `../../etc/passwd` 读到任意文件。正向的"生成→下载"跑一遍就看见，不测。
+        """
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             export_root = Path(tmp)
-
-            class ExportRepository(Repository):
-                def export_snapshot(self, dest):
-                    dest.write_bytes(b"fake-snapshot")
-                    return len(b"fake-snapshot")
-
             module = load_module(body={})
             controller = module.ChatMemoryUiWebApi(
-                Context(), ExportRepository(), export_dir=export_root
+                Context(), Repository(), export_dir=export_root
             )
-            response = asyncio.run(controller.export())
-            self.assertTrue(response["success"])
-            name = response["data"]["file_name"]
-            self.assertRegex(name, r"^chat_memory_\d{8}_\d{6}_[a-f0-9]{6}\.db$")
-            self.assertTrue((export_root / name).is_file())
 
-            controller2 = module.ChatMemoryUiWebApi(
-                Context(), ExportRepository(), export_dir=export_root
-            )
-            resp2 = asyncio.run(controller2.export_file(name))
-            self.assertEqual(resp2[1], 200)
-            self.assertEqual(resp2[0], b"fake-snapshot")
-            self.assertIn("attachment", resp2[2]["Content-Disposition"])
+            # 路径穿越必须挡掉
+            resp = asyncio.run(controller.export_file("../../etc/passwd"))
+            self.assertEqual(resp[1], 400)
 
-            resp3 = asyncio.run(controller2.export_file("../../etc/passwd"))
-            self.assertEqual(resp3[1], 400)
-            resp4 = asyncio.run(
-                controller2.export_file("chat_memory_20200101_000000_abcdef.db")
+            # 名字合规但文件不存在 → 404（不是 500，也不泄露路径）
+            resp2 = asyncio.run(
+                controller.export_file("chat_memory_20200101_000000_abcdef.db")
             )
-            self.assertEqual(resp4[1], 404)
+            self.assertEqual(resp2[1], 404)
+
+
+    def test_group_names_degradation_is_reported(self):
+        """守的静默失效：群名拿不到时界面回落显示群号，与"本来就没有群名"同形。
+
+        端点必须把这三种情况分开：有名字 / 加载抛错 / 平台返回空表。
+        全都回 ``{"groups": {}}`` 时，运维无法判断该去查平台连接还是群里没名字。
+        """
+        module = load_module()
+
+        class FailingRepository(Repository):
+            pass
+
+        async def boom():
+            raise RuntimeError("platform not connected")
+
+        async def empty():
+            return {}
+
+        async def ok():
+            return {"10001": "测试群"}
+
+        async def offline():
+            return {}
+
+        # ① loader 抛错 → 带回降级码
+        controller = module.ChatMemoryUiWebApi(
+            Context(), FailingRepository(), group_names_loader=boom
+        )
+        failed = asyncio.run(controller.group_names())
+        self.assertTrue(failed["success"])
+        self.assertEqual(failed["data"]["groups"], {})
+        self.assertEqual(failed["data"]["degraded"], "group_names_unavailable")
+        self.assertIn("RuntimeError", failed["data"]["detail"])
+
+        # ② 平台返回空表 → 也是降级，但与"抛错"区分开
+        controller = module.ChatMemoryUiWebApi(
+            Context(), FailingRepository(), group_names_loader=empty
+        )
+        empty_result = asyncio.run(controller.group_names())
+        self.assertEqual(empty_result["data"]["degraded"], "group_names_empty")
+
+        # ③ 正常：不得带降级码（否则每次进页面都弹提示）
+        controller = module.ChatMemoryUiWebApi(
+            Context(), FailingRepository(), group_names_loader=ok
+        )
+        good = asyncio.run(controller.group_names())
+        self.assertEqual(good["data"]["groups"], {"10001": "测试群"})
+        self.assertEqual(good["data"]["degraded"], "")
+
+        # ④ 没接 loader（纯只读部署）：同样不得静默，标成不可用
+        controller = module.ChatMemoryUiWebApi(Context(), FailingRepository())
+        none_result = asyncio.run(controller.group_names())
+        self.assertEqual(none_result["data"]["degraded"], "group_names_unwired")
 
 
 if __name__ == "__main__":

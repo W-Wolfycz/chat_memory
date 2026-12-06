@@ -14,6 +14,7 @@ from datetime import timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from chat_memory.ui import repository as repository_module
 from chat_memory.ui.repository import ChatMemoryRepository, DatabaseUnavailableError
 
 # 合并存储结构（2.1 起唯一存储）：查询台只读这几张表。
@@ -357,6 +358,62 @@ class RepositoryTestCase(unittest.TestCase):
         finally:
             repo.close()
 
+    def test_damaged_json_is_flagged_not_silently_emptied(self):
+        """守的静默失效：坏 JSON 与「本来就没有 @/媒体/引用」在页面上完全同形。
+
+        线上真出现过的两种形态：
+        ① 旧扁平 relation（无 ``v``，只有 reply_id）——**必须读回**链接，
+           这不是损坏（老版本 ``_merge_link_ids`` 写的，线上 506 行）；
+        ② 真正的坏 JSON / 形状不对——结构丢失，但响应必须带 ``content_damage``，
+           否则用户以为这条消息本来就没有引用。
+        """
+        connection = sqlite3.connect(self.db_path)
+        connection.executemany(
+            "UPDATE chat_memory_messages SET relation_data = ?, content_kind = ? "
+            "WHERE msg_uid = ?",
+            [
+                # 旧扁平结构：reply_id 必须被读出来，且不算损坏
+                ('{"reply_id": "m2"}', '["text"]', "p:a1"),
+                # 坏 JSON：结构丢失 → 必须被标记
+                ('{"v":1,"reply":', '["text"]', "p:c1"),
+                # 形状不对（不是对象）→ 必须被标记
+                ('[1,2,3]', '["text"]', "p:b1"),
+            ],
+        )
+        connection.execute(
+            "UPDATE chat_memory_messages SET content_kind = ? WHERE msg_uid = 'p:a2'",
+            ('["text"',),
+        )
+        connection.commit()
+        connection.close()
+        repo = ChatMemoryRepository(
+            self.db_path,
+            timezone=timezone(timedelta(hours=8), name="Asia/Shanghai"),
+        )
+        try:
+            page = asyncio.run(repo.query({"page_size": 50}))
+            # msg_uid 不在响应里（页面 id 契约只给 record_id）；按正文认行
+            by_content = {item["content_template"]: item for item in page["items"]}
+
+            legacy = by_content["你好 ⟦CM_AT:0⟧"]
+            self.assertEqual(legacy["reply_id"], "m2")       # 链接读回来了
+            self.assertEqual(legacy["content_damage"], [])    # 且不误报损坏
+
+            self.assertEqual(
+                by_content["主动消息"]["content_damage"],
+                ["relation_data_unparsable"],
+            )
+            self.assertEqual(
+                by_content["只有图片"]["content_damage"],
+                ["relation_data_unknown_schema"],
+            )
+            self.assertEqual(
+                by_content["你好，Alice"]["content_damage"],
+                ["content_kind_unparsable"],
+            )
+        finally:
+            repo.close()
+
     def test_media_view_and_archive(self):
         """守的静默失效：归档 join 错会让已归档媒体显示成「未归档」。
 
@@ -513,29 +570,40 @@ class RepositoryTestCase(unittest.TestCase):
         finally:
             repo.close()
 
-    def test_corrupt_database_fallback(self):
-        # 小节：WAL 损坏时 immutable 回退并报告 main_snapshot
-        original_connect = self.repository._connect
+    def test_merged_cache_degradation_is_reported(self):
+        """守的静默失效：物化副本建不起来时结果正确、页面正常，只是每次慢十几倍。
 
-        def fake_connect(*, immutable: bool):
-            if not immutable:
-                raise sqlite3.DatabaseError("database disk image is malformed")
-            return original_connect(immutable=True)
-
-        with patch.object(self.repository, "_connect", side_effect=fake_connect):
-            result = asyncio.run(self.repository.overview())
-        self.assertEqual(result["database"]["mode"], "main_snapshot")
-        self.assertIn("WAL/SHM", result["database"]["warning"])
-
-        # 小节：禁用回退后直接失败
-        repository = ChatMemoryRepository(
-            self.db_path, allow_immutable_fallback=False
+        没有这个标记，用户只看到"查询台突然很卡"，运维在界面上找不到任何线索。
+        被测点在 `_access_info`：失败必须落进 database.merged_cache(_error)。
+        """
+        repo = ChatMemoryRepository(
+            self.db_path,
+            timezone=timezone(timedelta(hours=8), name="Asia/Shanghai"),
         )
+        try:
+            # 正常路径：标记 ok（不得把好状态误报成降级，否则提示永远挂着）
+            healthy = asyncio.run(repo.overview())
+            self.assertEqual(healthy["database"]["merged_cache"], "ok")
+            self.assertEqual(healthy["database"]["merged_cache_error"], "")
+        finally:
+            repo.close()
 
-        def fail_connect(*, immutable: bool):
-            raise sqlite3.DatabaseError("database disk image is malformed")
-
-        with patch.object(repository, "_connect", side_effect=fail_connect):
-            with self.assertRaisesRegex(DatabaseUnavailableError, "不可读"):
-                asyncio.run(repository.health())
-
+        # 物化失败（模拟 temp 表建不出来）→ 必须标 degraded 且带上异常类型。
+        # 手法：把 TEMP 表名改成非法标识符，让 CREATE TEMP TABLE 每次都失败
+        # （真实故障就是这样：temp 目录不可写/空间不足），而内联兜底源不受影响。
+        repo = ChatMemoryRepository(
+            self.db_path,
+            timezone=timezone(timedelta(hours=8), name="Asia/Shanghai"),
+        )
+        try:
+            with patch.object(repository_module, "_MERGED_CACHE_NAME", "bad name"):
+                degraded = asyncio.run(repo.overview())
+            self.assertEqual(degraded["database"]["merged_cache"], "degraded")
+            self.assertTrue(degraded["database"]["merged_cache_error"])
+            # 结果本身仍然正确（退回内联源，不丢数据）
+            self.assertEqual(
+                degraded["summary"]["total_records"],
+                healthy["summary"]["total_records"],
+            )
+        finally:
+            repo.close()

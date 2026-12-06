@@ -4,7 +4,7 @@
 
 从 1.x 的"每条消息按实例各存一份"，到 2.0 的"一条消息只存一份、三个 BOT 共享同一份事实"，再到 2.1 的"只保留合并存储一套读写"——这条合并存储的路拆过好几版设计、也踩过双写丢正文的坑，现在只走一套表。
 
-- 版本 `2.1.0` ｜ 平台：NapCat（`aiocqhttp`）、`qq_official` ｜ AstrBot `>=4.16,<5`
+- 版本 `2.2.0` ｜ 平台：NapCat（`aiocqhttp`）、`qq_official` ｜ AstrBot `>=4.16,<5`
 - 仓库：<https://github.com/W-Wolfycz/chat_memory>
 
 ---
@@ -58,7 +58,7 @@ CM 要记录**你自己说了什么**——分段回复的每一段、平台改�
 - **旧表不会自动删除**：`chat_memory_records` / `chat_memory_tool_records` 留在数据库文件里，占用空间但不影响运行，需要腾地方时自己用 SQLite 工具删掉。
 - 双写期间磁盘占用会翻倍（两份数据），2.1 停写旧表后不再增长。
 
-详细信息见 [CHANGELOG](CHANGELOG.md) 的 2.1.0 段。
+详细信息见 [CHANGELOG](CHANGELOG.md) 的 2.2.0 段。
 
 ---
 
@@ -97,6 +97,8 @@ context_takeover.cross_session_private_only = true
 ```
 
 **媒体归档**：`media_archive.enabled = true`（默认），保留期 `retention_days = 30`、总量上限 `max_total_mb = 2048`。视频默认不归档（`include_video = false`）。
+
+同一组下还有两项控制图片怎么进上下文：`keep_image_caption = true`（默认）留存主模型不支持识图时 AstrBot 生成的图片描述，历史记录里的图片因此带内容说明；`image_read_tool = false`（默认）决定是否给模型一个按图片编号回档看原图的工具——**只有主模型本身支持识图时才会注入**，主模型不识图时开了也不生效（AstrBot 只会把工具取回的图交给能识图的模型）。图片本体始终不进上下文。
 
 完整配置项（含说明与默认值）见文末 §9.1。
 
@@ -145,7 +147,7 @@ AstrBot → 插件 → ChatMemory，三个页面：
 
 1. **看不到双写起点之前的历史**：合并存储从双写那天开始记，更早的记录留在旧表里，本插件不再读。
 2. **自己发言的形态依赖回显**：宽限内没认领到轮次的段只写物理行，这一轮会退回"草稿正文"（同一轮多段时按序拼接）。
-3. **上下文窗口是"最近 N 轮"**：超限时按 `context_takeover.retain_ratio` 回退到块对齐的起点再补满，前缀缓存命中率约等于该比例；`100` 等于逐条裁剪。
+3. **上下文窗口是"最近 N 轮"**：超限时按 `context_takeover.retain_ratio` 回退到块对齐的起点再补满，前缀缓存命中率约等于该比例；`100` 等于逐条裁剪。开启 `cross_session` 时窗口起点**按会话各记一份**（每个会话记住自己在窗口里的最早一条），所以跨会话池里各会话的消息序号从 1 数起、量级差上千倍也不会互相挤掉——缓存收益与单会话时一样。
 4. **旧表仍在库里**：`chat_memory_records` / `chat_memory_tool_records` 停用但不自动删除，需要腾空间时自己清理。
 
 ---
@@ -161,7 +163,7 @@ AstrBot → 插件 → ChatMemory，三个页面：
 | `log_with_bot_id` | bool | `false` | 日志前缀加 `[platform:{platform_id}]` |
 | `sent_capture_history` | bool | `false` | 发送后拉群历史（回显的兜底） |
 | `context_takeover.enable` | bool | `false` | 接管上下文 |
-| `context_takeover.cross_session` | bool | `false` | 跨 UMO 取数 |
+| `context_takeover.cross_session` | bool | `false` | 跨 UMO 取数（窗口起点按会话各记一份，各会话不会互相挤掉） |
 | `context_takeover.cross_session_private_only` | bool | `false` | 只在私聊里跨会话（群聊只读当前群）；勾了 `cross_session` 才显示 |
 | `context_takeover.cross_session_blacklist` | list | `[]` | 黑名单 `G:<群号>` / `F:<用户号>` |
 | `context_takeover.full_group` | bool | `false` | 整群取数（不限当前用户） |
@@ -181,6 +183,8 @@ AstrBot → 插件 → ChatMemory，三个页面：
 | `media_archive.include_video` | bool | `false` | 归档视频 |
 | `media_archive.retention_days` | int | `30` | 保留天数 |
 | `media_archive.max_total_mb` | int | `2048` | 归档总量上限 |
+| `media_archive.keep_image_caption` | bool | `true` | 留存图片描述，历史记录里的图片带内容说明 |
+| `media_archive.image_read_tool` | bool | `false` | 允许模型按需看原图；**仅主模型支持识图时才注入**，开启后每张图多消耗 token |
 
 ### 9.2 表结构（合并存储，结构线 6）
 
@@ -253,6 +257,7 @@ SELECT msg_uid, platform_id, self_id, conversation_id, umo, role, platform_messa
 ```
 
 - `content` 是**模板**：`⟦CM_AT:n⟧` 等占位符要按 `relation_data` 渲染后再用（渲染逻辑在 `relation_codec.render_content_template()`，纯函数，可照抄）。已知 token 清单见 `relation_codec.KNOWN_CONTENT_TOKENS`，渲染后自检用 `count_unrendered_tokens()`（返回空字典＝干净）；**跨插件不要直接 import 子模块**（会 ModuleNotFoundError），走插件实例的同名方法：`cm.count_unrendered_tokens(text)`（同步）。遇到不认识的 token 建议计数告警，不要静默吞掉。
+- 图片在渲染结果里是 `<cm_image id="媒体编号">描述</cm_image>`（无描述时 `<cm_image id="媒体编号"/>`），编号即 `relation_data.media[].id`。**自行渲染时拿不到描述文本**——描述存在 `chat_memory_media_archive_caption` 表，按编号可取；不取也只会得到不带内容的标签，不是错误。
 - 消息表没有"收/发"之分：谁发的看 `sender_id`，是不是本实例发的看参与行 `role`。
 - `seq` 只增不减、**允许空洞**（删除与并发观察会留空号）；不要用 `rowid` 代替。
 - 幂等键用 `msg_uid`，不要用 `(content, 时间)`。
@@ -262,6 +267,6 @@ SELECT msg_uid, platform_id, self_id, conversation_id, umo, role, platform_messa
 
 ### 9.7 版本与结构
 
-- 插件版本 `2.1.0`；合并存储结构线 `6`。
+- 插件版本 `2.2.0`；合并存储结构线 `6`。
 - 结构变更走 `SHADOW_MIGRATIONS` 累积迁移，不丢弃重建；起点时间 `dual_write_started_at` 随迁移保留。
 - 后续路线：删旧表与旧索引（本版只停用不删）→ 合并存储结构线继续演进。

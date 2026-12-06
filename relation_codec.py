@@ -50,8 +50,10 @@ def count_unrendered_tokens(text: str) -> dict[str, int]:
         if hits:
             counts[prefix.rstrip(":")] = hits
     return counts
-# kind → 上下文占位标签（poke/emoji/file 由 _media_label_of 特判，
-# 其余与 context_builder.MEDIA_PLACEHOLDER_LABELS 同名）
+# kind → 上下文占位标签（poke/emoji/file/image 由 _media_label_of 特判，
+# 其余与 context_builder.MEDIA_PLACEHOLDER_LABELS 同名）。
+# 注意 "image" 只是**无 id 时的兜底**：正常走 image_label()，输出
+# <cm_image id="...">描述</cm_image> 或 <cm_image id="..."/>。
 MEDIA_KIND_LABELS = {
     "image": "<cm_image/>",
     "video": "<cm_video/>",
@@ -249,6 +251,23 @@ def mention_label(mention: Any) -> str:
     return nickname or "未知成员"
 
 
+def image_label(item: Any, caption: str = "") -> str:
+    """图片条目 → ``<cm_image id="...">描述</cm_image>``（无描述时自闭合）。
+
+    ``id`` 是媒体条目的 ``media_id``（32 位随机 hex，不含隐私信息），模型凭它调
+    ``cm_view_image`` 回档取原图——**没有 id 模型就够不着图**，所以有 id 时必须带上。
+    ``path`` 故意不放：模型不需要服务器目录结构，工具按 id 查库即可。
+    """
+    media_id = ""
+    if isinstance(item, dict):
+        media_id = str(item.get("id") or "").strip()
+    text = str(caption or "").strip()
+    id_attr = f' id="{xml_escape(media_id, quote=True)}"' if media_id else ""
+    if text:
+        return f"<cm_image{id_attr}>{xml_escape(text, quote=True)}</cm_image>"
+    return f"<cm_image{id_attr}/>"
+
+
 def _media_label_of(item: Any) -> str:
     """单个 media 条目 → 上下文占位标签（emoji 带名称、file 带文件名、poke 走事件）。"""
     kind = str(item.get("kind") or "") if isinstance(item, dict) else ""
@@ -271,6 +290,8 @@ def _media_label_of(item: Any) -> str:
         name = str(item.get("name") or "").strip()
         if name:
             return f'<cm_file name="{xml_escape(name, quote=True)}"/>'
+    if kind == "image":
+        return image_label(item)
     return MEDIA_KIND_LABELS.get(kind, "<cm_unknown/>")
 
 
